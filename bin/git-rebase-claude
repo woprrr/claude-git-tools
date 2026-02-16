@@ -1,0 +1,112 @@
+#!/bin/bash
+#
+# git-rebase-claude - Git rebase wrapper that calls Claude Code on conflicts
+#
+# Usage: git rebase-claude <args>
+#   Same arguments as git rebase (e.g., git rebase-claude master)
+#
+# When a conflict is detected during rebase, Claude Code is invoked
+# to automatically resolve the conflicted files.
+
+set -euo pipefail
+
+if [ $# -eq 0 ]; then
+  echo "Usage: git rebase-claude <rebase-args>"
+  echo "Example: git rebase-claude master"
+  exit 1
+fi
+
+git_dir=$(git rev-parse --git-dir 2>/dev/null) || {
+  echo "Error: not a git repository"
+  exit 1
+}
+
+# Run git rebase, allow non-zero exit (conflict case)
+set +e
+git rebase "$@"
+exit_code=$?
+set -e
+
+if [ $exit_code -eq 0 ]; then
+  echo "Rebase completed successfully, no conflicts."
+  exit 0
+fi
+
+# Check if we're in a rebase state
+if [ ! -d "$git_dir/rebase-merge" ] && [ ! -d "$git_dir/rebase-apply" ]; then
+  echo "Rebase failed but not due to conflicts."
+  exit $exit_code
+fi
+
+# Loop: resolve conflicts until rebase completes or a non-conflict error occurs
+while true; do
+  conflicted_files=$(git diff --name-only --diff-filter=U)
+
+  if [ -z "$conflicted_files" ]; then
+    echo "No more conflicted files detected."
+    break
+  fi
+
+  file_count=$(echo "$conflicted_files" | wc -l)
+  echo ""
+  echo "=== $file_count conflicted file(s) detected ==="
+  echo "$conflicted_files"
+  echo "================================="
+  echo ""
+  echo "Calling Claude Code to resolve conflicts..."
+  echo ""
+
+  claude --print "You are resolving git rebase conflicts. Here are the conflicted files:
+
+$conflicted_files
+
+Instructions:
+1. Read each conflicted file
+2. Look for conflict markers (<<<<<<< HEAD, =======, >>>>>>> ...)
+3. Resolve each conflict by merging both sides intelligently, preserving the intent of each change
+4. Remove all conflict markers
+5. Do NOT stage the files (no git add), I will handle that manually
+
+Resolve all conflicts now."
+
+  # Check if conflicts are actually resolved (no more conflict markers)
+  still_conflicted=$(git diff --name-only --diff-filter=U)
+
+  if [ -n "$still_conflicted" ]; then
+    echo ""
+    echo "Some files still have conflicts after Claude's resolution:"
+    echo "$still_conflicted"
+    echo ""
+    echo "You can:"
+    echo "  - Edit them manually"
+    echo "  - Run 'git rebase-claude' again"
+    echo "  - Run 'git rebase --abort' to cancel"
+    exit 1
+  fi
+
+  echo ""
+  echo "All conflicts resolved. Staging resolved files..."
+  echo "$conflicted_files" | xargs git add
+
+  echo "Continuing rebase..."
+  set +e
+  git rebase --continue
+  continue_exit=$?
+  set -e
+
+  if [ $continue_exit -eq 0 ]; then
+    echo ""
+    echo "Rebase completed successfully!"
+    exit 0
+  fi
+
+  # Check if there are more conflicts (next commit in rebase)
+  if [ -d "$git_dir/rebase-merge" ] || [ -d "$git_dir/rebase-apply" ]; then
+    echo ""
+    echo "Next commit in rebase has conflicts, resolving..."
+    continue
+  else
+    echo "Rebase --continue failed for a non-conflict reason."
+    exit $continue_exit
+  fi
+done
